@@ -11,6 +11,12 @@ const providers = {
   vertex: 'Vertex',
   foundry: 'Foundry',
 };
+const gatewayPresets = {
+  FreeModel: 'https://freemodel.in/v1',
+  'Vercel AI Gateway': 'https://ai-gateway.vercel.sh/v1',
+  OpenRouter: 'https://openrouter.ai/api/v1',
+  OpenAI: 'https://api.openai.com/v1',
+};
 const steps = { connect: 'Connect', pitch: 'Pitch', result: 'Decision' };
 const tags = {
   Fact: 'fact',
@@ -30,16 +36,28 @@ const dollars = new Intl.NumberFormat('en-US', {
 });
 
 async function api(path, body) {
-  const response = await fetch('/api/v1/' + path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  }).catch(() => {
+  const controller = new AbortController();
+  const timer = path === 'evaluate' ? null : setTimeout(() => controller.abort(), 35_000);
+  let response, data;
+  try {
+    response = await fetch('/api/v1/' + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    data = await response.json();
+  } catch {
+    if (controller.signal.aborted || response?.status === 504 || response?.status === 408) {
+      throw new Error('The request timed out. Wait a moment and try again.');
+    }
+    if (response) throw new Error('The server returned an unreadable response (HTTP ' + response.status + '). Please retry.');
     throw new Error('The server could not be reached. Check your connection and try again.');
-  });
-  const data = await response.json().catch(() => null);
+  } finally {
+    clearTimeout(timer);
+  }
   if (!response.ok || !data) {
-    throw new Error(data?.error || 'The server could not complete the request. Try again.');
+    throw new Error(typeof data?.error === 'string' ? data.error : 'The server could not complete the request (HTTP ' + response.status + '). Try again.');
   }
   return data;
 }
@@ -48,20 +66,23 @@ function readPitch(form) {
   return Object.fromEntries([...new FormData(form)].map(([name, value]) => [name, value.trim()]));
 }
 
-function Field({ name, label, type = 'text', required = true, placeholder, maxLength = 300, disabled, pattern, title, list, describedBy }) {
+function Field({ name, label, type = 'text', required = true, placeholder, maxLength = 300, disabled, pattern, title, value, onChange, describedBy }) {
   return (
     <label className="arena-field">
       <span>{label}</span>
       <input
         name={name} type={type} required={required} placeholder={placeholder}
         autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={maxLength}
-        disabled={disabled} pattern={pattern} title={title} list={list} aria-describedby={describedBy}
+        disabled={disabled} pattern={pattern} title={title} value={value} onChange={onChange} aria-describedby={describedBy}
       />
     </label>
   );
 }
 
-function ProviderFields({ provider, scheme, setScheme }) {
+function ProviderFields({ provider }) {
+  const [baseUrl, setBaseUrl] = useState('');
+  const [scheme, setScheme] = useState('bearer');
+  const preset = Object.values(gatewayPresets).find((url) => url === baseUrl.trim().replace(/\/+$/, ''));
   switch (provider) {
     case 'bedrock':
       return <>
@@ -84,17 +105,23 @@ function ProviderFields({ provider, scheme, setScheme }) {
       </>;
     default:
       return <>
+        <label className="arena-field">
+          <span>Gateway preset</span>
+          <select value={preset || ''} onChange={(event) => {
+            setBaseUrl(event.target.value);
+            setScheme('bearer');
+          }}>
+            <option value="">Custom gateway</option>
+            {Object.entries(gatewayPresets).map(([name, url]) => <option key={url} value={url}>{name}</option>)}
+          </select>
+        </label>
         <div className="arena-field-group">
           <Field name="baseUrl" label="Gateway Base URL" type="url" placeholder="https://ai-gateway.vercel.sh/v1"
-            maxLength={500} list="gateway-presets" describedBy="gateway-url-help" />
-          <datalist id="gateway-presets">
-            <option value="https://ai-gateway.vercel.sh/v1">Vercel AI Gateway</option>
-            <option value="https://openrouter.ai/api/v1">OpenRouter</option>
-            <option value="https://api.openai.com/v1">OpenAI</option>
-            <option value="https://freemodel.in/v1">FreeModel</option>
-          </datalist>
+            maxLength={500} value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} describedBy="gateway-url-help" />
           <p className="arena-help" id="gateway-url-help">
-            Pick a suggestion for Vercel AI Gateway, OpenRouter, or OpenAI. For a custom OpenAI-compatible gateway, enter its public HTTPS base URL, such as <code>https://gateway.example.com/v1</code>. Use the key and auth scheme that match that endpoint.
+            {preset === gatewayPresets.FreeModel
+              ? <>Choose Bearer and paste just your <code>fm_…</code> key. Enable <code>inference</code> and <code>models:read</code> on the key. The public catalog can load before your key is verified.</>
+              : 'Choose a preset or enter the public HTTPS base URL for your OpenAI-compatible gateway. Changing the URL clears the key.'}
           </p>
         </div>
         <label className="arena-field">
@@ -106,7 +133,7 @@ function ProviderFields({ provider, scheme, setScheme }) {
             <option value="none">None</option>
           </select>
         </label>
-        <Field name="apiKey" label="Gateway API Key" type="password" required={scheme !== 'none'} disabled={scheme === 'none'} maxLength={8192} />
+        <Field key={baseUrl} name="apiKey" label="Gateway API Key" type="password" required={scheme !== 'none'} disabled={scheme === 'none'} maxLength={8192} />
       </>;
   }
 }
@@ -292,7 +319,6 @@ export default function Arena() {
   const previousStep = useRef('connect');
   const [step, setStep] = useState('connect');
   const [provider, setProvider] = useState('gateway');
-  const [scheme, setScheme] = useState('bearer');
   const [checks, setChecks] = useState(idleChecks);
   const [busy, setBusy] = useState(false);
   const [catalog, setCatalog] = useState(null);
@@ -347,14 +373,16 @@ export default function Arena() {
 
     try {
       const [health, discovered] = await Promise.all([
-        check('health', ({ ok, latencyMs }) => {
+        check('health', ({ ok, latencyMs, verification }) => {
           if (!ok || !Number.isFinite(latencyMs)) throw new Error('The server returned an invalid connection status.');
+          if (verification === 'model-access') return 'Key verified · ' + latencyMs + ' ms · Inference untested';
           return 'Connected · ' + latencyMs + ' ms';
         }),
-        check('models', ({ models, suggestedModel }) => {
-          if (!Array.isArray(models) || !models.some((entry) => entry.id === suggestedModel)) throw new Error('No usable models were found.');
+        check('models', ({ models, suggestedModel, publicCatalog }) => {
+          if (!Array.isArray(models) || !models.every((entry) => typeof entry?.id === 'string' && typeof entry.name === 'string') ||
+              !models.some((entry) => entry.id === suggestedModel)) throw new Error('No usable models were found.');
           const free = models.filter((entry) => entry.free).length;
-          return models.length + ' available · ' + free + ' marked free';
+          return models.length + (publicCatalog ? ' listed · ' : ' available · ') + free + ' marked free';
         }),
       ]);
       if (health && discovered) {
@@ -444,7 +472,7 @@ export default function Arena() {
                   ))}
                 </div>
                 <div className="arena-fields" key={provider}>
-                  <ProviderFields provider={provider} scheme={scheme} setScheme={setScheme} />
+                  <ProviderFields provider={provider} />
                 </div>
                 <p className="arena-help">Credentials are used for your requests in this tab and cleared when you leave or change connections.</p>
                 <div className="arena-form-actions">

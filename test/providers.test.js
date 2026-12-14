@@ -166,15 +166,15 @@ test("FreeModel labels documented models from the live API catalog and recommend
   const gateway = { ...customGateway, baseUrl: "https://freemodel.in/v1/", authScheme: "bearer" };
   setupGatewayTransport(t, publicRecords, (path, options) => {
     assert.ok(["/v1/models", "/another-api/models"].includes(path));
-    assert.equal(options.headers.authorization, "Bearer fixture-only");
+    assert.equal(options.headers.authorization, path === "/v1/models" ? undefined : "Bearer fixture-only");
     return [200, { data: [
-      { id: "claude-sonnet-5" }, { id: "grok-4.7", free: false }, { id: "claude-haiku-5.5" },
+      { id: "claude-sonnet-5" }, { id: "grok-4.7", free: false }, { id: "claude-haiku-5.5" }, { id: "grok-4.6" },
       { id: "gpt-6-luna", pricing: { input_per_1k: 0.0001, output_per_1k: 0.0005 } },
     ] }];
   }, "freemodel.in");
   const models = await discoverModels(gateway);
   assert.deepEqual(models.map(({ id, free }) => [id, free]), [
-    ["gpt-6-luna", true], ["claude-haiku-5.5", true], ["claude-sonnet-5", false], ["grok-4.7", false],
+    ["gpt-6-luna", true], ["claude-haiku-5.5", true], ["claude-sonnet-5", false], ["grok-4.7", false], ["grok-4.6", false],
   ]);
   const generic = await discoverModels({ ...gateway, baseUrl: "https://freemodel.in/another-api" });
   assert.equal(generic.find(({ id }) => id === "gpt-6-luna").free, null);
@@ -184,6 +184,7 @@ test("FreeModel requires a valid auth header on its free token-count health prob
   setGatewayHosts(t, undefined);
   const gateway = { ...customGateway, baseUrl: "https://freemodel.in/v1", authScheme: "x-api-key" };
   const transport = setupGatewayTransport(t, publicRecords, (path, options, body) => {
+    if (path === "/v1/models/gpt-6-luna") return [200, { id: "wrong-id" }];
     assert.equal(path, "/v1/messages/count_tokens");
     assert.equal(options.method, "POST");
     assert.equal(JSON.parse(body).model, "gpt-6-luna");
@@ -196,7 +197,77 @@ test("FreeModel requires a valid auth header on its free token-count health prob
   await assert.rejects(checkHealth({ ...gateway, apiKey: "wrong-fixture-key" }), { status: 403 });
   await assert.rejects(checkHealth({ ...gateway, apiKey: "unexpected-response-key" }), { status: 502 });
   await assert.rejects(checkHealth({ ...gateway, authScheme: "none" }), { status: 400, message: /Bearer or x-api-key/ });
-  assert.equal(transport.mock.callCount(), 3);
+  assert.equal(transport.mock.callCount(), 4);
+});
+
+const freeModel = { ...customGateway, baseUrl: "https://freemodel.in", authScheme: "bearer" };
+
+test("FreeModel recovers from a malformed token count only with an authenticated model response", async (t) => {
+  setGatewayHosts(t, undefined);
+  const transport = setupGatewayTransport(t, publicRecords, (path, options) => {
+    assert.equal(options.headers.authorization, "Bearer fixture-only");
+    if (path === "/v1/messages/count_tokens") return [200, { input_tokens: null }];
+    assert.equal(path, "/v1/models/gpt-6-luna");
+    return [200, { id: "gpt-6-luna" }];
+  }, "freemodel.in");
+  assert.equal((await checkHealth(freeModel)).verification, "model-access");
+  assert.equal(transport.mock.callCount(), 2);
+});
+
+test("FreeModel falls back after a stalled probe and keeps the outer deadline", async (t) => {
+  setGatewayHosts(t, undefined);
+  const deadline = new AbortController();
+  const probe = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    assert.equal(ms, 8_000);
+    return probe.signal;
+  });
+  const calls = [];
+  t.mock.method(https, "request", (url, options, respond) => {
+    calls.push(url.pathname);
+    const request = new EventEmitter();
+    request.end = () => {
+      if (url.pathname.endsWith("/count_tokens")) {
+        options.signal.addEventListener("abort", () => request.emit("error", options.signal.reason));
+        probe.abort(new DOMException("Timed out", "TimeoutError"));
+      } else {
+        assert.equal(options.signal, deadline.signal);
+        const response = Readable.from([Buffer.from('{"id":"gpt-6-luna"}')]);
+        response.statusCode = 200;
+        respond(response);
+      }
+    };
+    return request;
+  });
+  const result = await checkHealth(freeModel, deadline.signal);
+  assert.equal(result.verification, "model-access");
+  assert.deepEqual(calls, ["/v1/messages/count_tokens", "/v1/models/gpt-6-luna"]);
+});
+
+test("FreeModel discovery retries an unusable public catalog with credentials", async (t) => {
+  setGatewayHosts(t, undefined);
+  const transport = setupGatewayTransport(t, publicRecords, (path, options) => {
+    assert.equal(path, "/v1/models");
+    if (!options.headers.authorization) return [200, { data: [] }];
+    assert.equal(options.headers.authorization, "Bearer fixture-only");
+    return [200, { data: [{ id: "gpt-6-luna" }] }];
+  }, "freemodel.in");
+  assert.equal((await discoverModels(freeModel))[0].id, "gpt-6-luna");
+  assert.equal(transport.mock.callCount(), 2);
+});
+
+test("FreeModel surfaces key scope errors without retrying or revealing upstream messages", async (t) => {
+  setGatewayHosts(t, undefined);
+  const transport = setupGatewayTransport(t, publicRecords, () => [403, {
+    error: { code: "insufficient_scope", message: "hidden detail" },
+  }], "freemodel.in");
+  await assert.rejects(checkHealth(freeModel), (error) => {
+    assert.equal(error.status, 403);
+    assert.match(error.message, /inference/);
+    assert.doesNotMatch(error.message, /hidden detail/);
+    return true;
+  });
+  assert.equal(transport.mock.callCount(), 1);
 });
 
 test("Foundry preserves a custom deployment name and uses the resource's v1 API", async (t) => {

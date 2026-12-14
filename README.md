@@ -33,7 +33,15 @@ The evaluate route reserves 200 seconds on Vercel. Its application deadline is 1
 
 A deployed app reaches a Gateway from the Vercel server, so a Gateway running on your laptop needs the local app. To use a Gateway under your control on the same machine as the Next.js development server, set `GATEWAY_DEV_ORIGIN=http://127.0.0.1:11434` (adjust the port to your service), restart Next.js, and enter `http://127.0.0.1:11434/v1` when that is the service’s API path. The local origin setting is development-only.
 
-For [FreeModel](https://freemodel.in/docs/getting-started), use `https://freemodel.in/v1` with **Authorization · Bearer** and your `fm_…` key. The app uses FreeModel’s no-cost token-count endpoint to check the key separately from model discovery. It offers eligible models from the published free plan and runs its calls in groups of three to fit the provider’s account-level concurrency limit. Simultaneous pitches on the same FreeModel account share that limit.
+### FreeModel connection checks
+
+Choose **Gateway → FreeModel** to fill in `https://freemodel.in/v1` and select **Authorization · Bearer**. Paste only the `fm_…` key and click **Test Connection**. Enable [inference and models:read](https://freemodel.in/docs/api-keys) on the key. Changing the gateway address clears the key.
+
+- **Health and latency** checks the key with a no-cost token count. If that times out after eight seconds or returns an unusable response, the app checks access to a single model using the same key. “Inference untested” means the model lookup succeeded but the token count could not confirm inference access. A key rejection stops the check.
+- **Model discovery** reads the [public catalog](https://freemodel.in/docs/models) separately and retries once with the key if the public list is unavailable. The catalog can include paid models. A model count alone does not validate credentials. **Continue** requires both checks to succeed.
+- Each check has a 25-second server deadline inside a 30-second Vercel function. The browser stops waiting after 35 seconds. If both checks time out, retry after checking the provider’s status. A deployment with a custom hostname allowlist must include `freemodel.in`.
+
+The app marks models on the [published free plan](https://freemodel.in/docs/free-plan) and runs calls in groups of three. Simultaneous pitches on the same account share the provider’s concurrency limit.
 
 The connection test makes independent reachability and discovery requests in parallel. Vercel uses its signed-in credit balance endpoint and OpenRouter uses its key status endpoint for the reachability probe. Catalog access can differ from chat inference access. A `free` value of `true` requires explicit free pricing metadata or documented FreeModel plan eligibility, `false` indicates a paid offering, and `null` means pricing is unknown. The suggested model prefers an explicitly free chat listing when available. Free models may have separate provider quotas. Choose overrides in the connection screen if the default is unsuitable for a particular investor.
 
